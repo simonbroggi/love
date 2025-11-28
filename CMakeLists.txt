@@ -1,5 +1,5 @@
 #
-# Copyright (c) 2006-2024 LOVE Development Team
+# Copyright (c) 2006-2025 LOVE Development Team
 #
 # This software is provided 'as-is', without any express or implied
 # warranty.  In no event will the authors be held liable for any damages
@@ -23,13 +23,14 @@ if(${CMAKE_CURRENT_SOURCE_DIR} STREQUAL ${CMAKE_CURRENT_BINARY_DIR})
 	message(FATAL_ERROR "Prevented in-tree build.")
 endif()
 
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.19)
 
 project(love)
 
 set(CMAKE_MODULE_PATH "${love_SOURCE_DIR}/extra/cmake" ${CMAKE_MODULE_PATH})
 set(CMAKE_POSITION_INDEPENDENT_CODE TRUE) # Needed for shared libs on Linux. (-fPIC).
 set(CMAKE_CXX_STANDARD 17)
+set_property(GLOBAL PROPERTY USE_FOLDERS ON)	# Allow grouping projects in Visual Studio
 
 if(APPLE)
 	message(WARNING "CMake is not an officially supported build system for love on Apple platforms.")
@@ -41,6 +42,8 @@ if(MINGW)
 	message(WARNING "Use megasource with Visual Studio instead.")
 	message(WARNING "Please see https://github.com/love2d/megasource")
 endif()
+
+include(LoveMacros)
 
 # Extract version.h contents.
 file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/common/version.h LOVE_VERSION_FILE_CONTENTS)
@@ -114,16 +117,6 @@ if(MEGA)
 	# binary (in e.g. the installer). Example: msvcp140.dll.
 	set(LOVE_MSVC_DLLS ${MEGA_MSVC_DLLS})
 
-	if(APPLE)
-		# Some files do #include <SDL2/SDL.h>, but building with megasource
-		# requires #include <SDL.h>.
-		add_definitions(-DLOVE_MACOSX_SDL_DIRECT_INCLUDE)
-	endif ()
-
-	# SDL2 links with some DirectX libraries, and we apparently also
-	# pull those libraries in for linkage because we link with SDL2.
-	set(LOVE_LINK_DIRS ${SDL_LINK_DIR})
-
 	# These DLLs are moved next to the love binary in a post-build step to
 	# love runnable from inside Visual Studio.
 	#
@@ -132,7 +125,6 @@ if(MEGA)
 	# We detect whether or not each item is a target, and take the appropriate
 	# action.
 	set(LOVE_MOVE_DLLS
-		${MEGA_SDL2}
 		${MEGA_SDL3}
 		${MEGA_OPENAL}
 	)
@@ -144,7 +136,7 @@ if(MEGA)
 		set(LOVE_EXTRA_DLLS)
 	endif()
 
-	target_link_libraries(lovedep::SDL INTERFACE ${MEGA_SDL2} ${MEGA_SDL2MAIN} ${MEGA_SDL3})
+	target_link_libraries(lovedep::SDL INTERFACE ${MEGA_SDL3})
 	target_link_libraries(lovedep::Freetype INTERFACE ${MEGA_FREETYPE})
 	target_link_libraries(lovedep::Harfbuzz INTERFACE ${MEGA_HARFBUZZ})
 	target_link_libraries(lovedep::OpenAL INTERFACE ${MEGA_OPENAL})
@@ -183,9 +175,9 @@ Please see https://github.com/love2d/megasource
 	# required for enet
 	add_definitions(-D HAS_SOCKLEN_T)
 
-	find_package(SDL2 2.0.9 REQUIRED CONFIG COMPONENTS SDL2main)
-	target_include_directories(lovedep::SDL INTERFACE ${SDL2_INCLUDE_DIRS})
-	target_link_libraries(lovedep::SDL INTERFACE ${SDL2_LIBRARIES})
+	find_package(SDL3 3.1.3 REQUIRED CONFIG)
+	target_include_directories(lovedep::SDL INTERFACE ${SDL3_INCLUDE_DIRS})
+	target_link_libraries(lovedep::SDL INTERFACE ${SDL3_LIBRARIES})
 
 	find_package(Freetype REQUIRED)
 	target_include_directories(lovedep::Freetype INTERFACE ${FREETYPE_INCLUDE_DIRS})
@@ -305,13 +297,27 @@ target_link_libraries(love_common PUBLIC
 
 if (APPLE)
 	target_sources(love_common PRIVATE
-		src/common/macos.mm
+		src/common/apple.mm
 	)
 	target_link_libraries(love_common PUBLIC
 		objc
 		"-framework CoreFoundation"
-		"-framework AppKit"
 	)
+	if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+		target_sources(love_common PRIVATE
+			src/common/macos.mm
+		)
+		target_link_libraries(love_common PUBLIC
+			"-framework AppKit"
+		)
+	else()
+		target_sources(love_common PRIVATE
+			src/common/ios.mm
+		)
+		target_link_libraries(love_common PUBLIC
+			"-framework UIKit"
+		)
+	endif()
 endif()
 
 #
@@ -641,35 +647,66 @@ target_link_libraries(love_graphics_opengl PUBLIC
 	lovedep::SDL
 )
 
-add_library(love_graphics_vulkan STATIC
-	src/modules/graphics/vulkan/Graphics.h
-	src/modules/graphics/vulkan/Graphics.cpp
-	src/modules/graphics/vulkan/GraphicsReadback.h
-	src/modules/graphics/vulkan/GraphicsReadback.cpp
-	src/modules/graphics/vulkan/Shader.h
-	src/modules/graphics/vulkan/Shader.cpp
-	src/modules/graphics/vulkan/ShaderStage.h
-	src/modules/graphics/vulkan/ShaderStage.cpp
-	src/modules/graphics/vulkan/StreamBuffer.h
-	src/modules/graphics/vulkan/StreamBuffer.cpp
-	src/modules/graphics/vulkan/Buffer.h
-	src/modules/graphics/vulkan/Buffer.cpp
-	src/modules/graphics/vulkan/Texture.h
-	src/modules/graphics/vulkan/Texture.cpp
-	src/modules/graphics/vulkan/Vulkan.h
-	src/modules/graphics/vulkan/Vulkan.cpp
-	src/modules/graphics/vulkan/VulkanWrapper.h
-)
-target_link_libraries(love_graphics_vulkan PUBLIC
-	lovedep::SDL
-)
-
 add_library(love_graphics INTERFACE)
 target_link_libraries(love_graphics INTERFACE
 	love_graphics_root
 	love_graphics_opengl
-	love_graphics_vulkan
 )
+
+if(APPLE)
+	add_library(love_graphics_metal STATIC
+		src/modules/graphics/metal/Buffer.h
+		src/modules/graphics/metal/Buffer.mm
+		src/modules/graphics/metal/Graphics.h
+		src/modules/graphics/metal/Graphics.mm
+		src/modules/graphics/metal/GraphicsReadback.h
+		src/modules/graphics/metal/GraphicsReadback.mm
+		src/modules/graphics/metal/Metal.h
+		src/modules/graphics/metal/Metal.mm
+		src/modules/graphics/metal/Shader.h
+		src/modules/graphics/metal/Shader.mm
+		src/modules/graphics/metal/ShaderStage.h
+		src/modules/graphics/metal/ShaderStage.mm
+		src/modules/graphics/metal/StreamBuffer.h
+		src/modules/graphics/metal/StreamBuffer.mm
+		src/modules/graphics/metal/Texture.h
+		src/modules/graphics/metal/Texture.mm
+	)
+	target_link_libraries(love_graphics_metal PUBLIC
+		objc
+		"-framework Metal"
+		"-framework QuartzCore"
+	)
+	target_link_libraries(love_graphics INTERFACE
+		love_graphics_metal
+	)
+else()
+	add_library(love_graphics_vulkan STATIC
+		src/modules/graphics/vulkan/Graphics.h
+		src/modules/graphics/vulkan/Graphics.cpp
+		src/modules/graphics/vulkan/GraphicsReadback.h
+		src/modules/graphics/vulkan/GraphicsReadback.cpp
+		src/modules/graphics/vulkan/Shader.h
+		src/modules/graphics/vulkan/Shader.cpp
+		src/modules/graphics/vulkan/ShaderStage.h
+		src/modules/graphics/vulkan/ShaderStage.cpp
+		src/modules/graphics/vulkan/StreamBuffer.h
+		src/modules/graphics/vulkan/StreamBuffer.cpp
+		src/modules/graphics/vulkan/Buffer.h
+		src/modules/graphics/vulkan/Buffer.cpp
+		src/modules/graphics/vulkan/Texture.h
+		src/modules/graphics/vulkan/Texture.cpp
+		src/modules/graphics/vulkan/Vulkan.h
+		src/modules/graphics/vulkan/Vulkan.cpp
+		src/modules/graphics/vulkan/VulkanWrapper.h
+	)
+	target_link_libraries(love_graphics_vulkan PUBLIC
+		lovedep::SDL
+	)
+	target_link_libraries(love_graphics INTERFACE
+		love_graphics_vulkan
+	)
+endif()
 
 #
 # love.image
@@ -748,8 +785,6 @@ target_link_libraries(love_joystick_root PUBLIC
 add_library(love_joystick_sdl STATIC
 	src/modules/joystick/sdl/Joystick.cpp
 	src/modules/joystick/sdl/Joystick.h
-	src/modules/joystick/sdl/JoystickSDL3.cpp
-	src/modules/joystick/sdl/JoystickSDL3.h
 	src/modules/joystick/sdl/JoystickModule.cpp
 	src/modules/joystick/sdl/JoystickModule.h
 )
@@ -1130,6 +1165,7 @@ target_link_libraries(love_timer PUBLIC
 #
 
 add_library(love_touch_root STATIC
+	src/modules/touch/Touch.cpp
 	src/modules/touch/Touch.h
 	src/modules/touch/wrap_Touch.cpp
 	src/modules/touch/wrap_Touch.h
@@ -1376,6 +1412,7 @@ add_library(love_3p_glslang
 	src/libraries/glslang/glslang/Include/ShHandle.h
 	src/libraries/glslang/glslang/Include/SpirvIntrinsics.h
 	src/libraries/glslang/glslang/Include/Types.h
+	src/libraries/glslang/glslang/Include/visibility.h
 	src/libraries/glslang/glslang/MachineIndependent/preprocessor/Pp.cpp
 	src/libraries/glslang/glslang/MachineIndependent/preprocessor/PpAtom.cpp
 	src/libraries/glslang/glslang/MachineIndependent/preprocessor/PpContext.cpp
@@ -1448,10 +1485,11 @@ add_library(love_3p_glslang
 	src/libraries/glslang/SPIRV/Logger.h
 	src/libraries/glslang/SPIRV/NonSemanticDebugPrintf.h
 	src/libraries/glslang/SPIRV/NonSemanticShaderDebugInfo100.h
-	src/libraries/glslang/SPIRV/spirv.hpp
+	src/libraries/glslang/SPIRV/spirv.hpp11
 	src/libraries/glslang/SPIRV/SpvBuilder.cpp
 	src/libraries/glslang/SPIRV/SpvBuilder.h
 	src/libraries/glslang/SPIRV/spvIR.h
+	src/libraries/glslang/SPIRV/spvUtil.h
 	src/libraries/glslang/SPIRV/SpvPostProcess.cpp
 	src/libraries/glslang/SPIRV/SPVRemapper.cpp
 	src/libraries/glslang/SPIRV/SPVRemapper.h
@@ -1587,15 +1625,19 @@ add_library(love_3p_luahttps
 	src/libraries/luahttps/src/common/HTTPS.h
 	src/libraries/luahttps/src/common/HTTPSClient.cpp
 	src/libraries/luahttps/src/common/HTTPSClient.h
+	src/libraries/luahttps/src/common/LibraryLoader.h
 	src/libraries/luahttps/src/common/PlaintextConnection.cpp
 	src/libraries/luahttps/src/common/PlaintextConnection.h
 	src/libraries/luahttps/src/generic/CurlClient.cpp
 	src/libraries/luahttps/src/generic/CurlClient.h
+	src/libraries/luahttps/src/generic/LinktimeLibraryLoader.cpp
 	src/libraries/luahttps/src/generic/OpenSSLConnection.cpp
 	src/libraries/luahttps/src/generic/OpenSSLConnection.h
+	src/libraries/luahttps/src/generic/UnixLibraryLoader.cpp
 	src/libraries/luahttps/src/lua/main.cpp
 	src/libraries/luahttps/src/windows/SChannelConnection.cpp
 	src/libraries/luahttps/src/windows/SChannelConnection.h
+	src/libraries/luahttps/src/windows/WindowsLibraryLoader.cpp
 	src/libraries/luahttps/src/windows/WinINetClient.cpp
 	src/libraries/luahttps/src/windows/WinINetClient.h
 )
@@ -1606,6 +1648,7 @@ if (APPLE)
 		src/libraries/luahttps/src/apple/NSURLClient.mm
 		src/libraries/luahttps/src/apple/NSURLClient.h
 	)
+	target_compile_options(love_3p_luahttps PRIVATE -fobjc-arc)
 endif()
 
 if(MSVC)
@@ -1846,8 +1889,6 @@ include_directories(
 	src/modules
 )
 
-link_directories(${LOVE_LINK_DIRS})
-
 if(MINGW)
 	# UTF-16 flags passed to windres. windres invokes gcc as preprocessor
 	# -> gcc outputs utf8, so windres must read-in codepage 65001 (utf8)
@@ -1869,7 +1910,7 @@ set_target_properties(liblove PROPERTIES
 	CXX_VISIBILITY_PRESET hidden
 	VISIBILITY_INLINES_HIDDEN ON
 	LIBRARY_OUTPUT_NAME "${LOVE_LIB_NAME}")
-target_link_libraries(liblove
+set(LIBLOVE_DEPENDENCIES
 	love_common
 	love_audio
 	love_data
@@ -1891,6 +1932,8 @@ target_link_libraries(liblove
 	love_touch
 	love_video
 	love_window
+)
+set(LIBLOVE_LIBRARIES
 	love_3p_box2d
 	love_3p_ddsparse
 	love_3p_enet
@@ -1907,10 +1950,23 @@ target_link_libraries(liblove
 	love_3p_wuff
 	love_3p_xxhash
 )
+target_link_libraries(liblove ${LIBLOVE_DEPENDENCIES} ${LIBLOVE_LIBRARIES})
 
 if(LOVE_EXTRA_DEPENDECIES)
 	add_dependencies(liblove ${LOVE_EXTRA_DEPENDECIES})
 endif()
+
+#
+# Group projects in Visual Studio
+#
+
+love_group_projects(NAME "liblove" NESTED TARGETS ${LIBLOVE_DEPENDENCIES})
+love_group_projects(NAME "liblove/libraries" NESTED TARGETS ${LIBLOVE_LIBRARIES})
+love_group_projects(NAME "liblove" TARGETS liblove ${LOVE_EXTRA_DEPENDECIES})
+
+love_group_projects(NAME "lovedep" TARGETS lovedep::SDL lovedep::Freetype lovedep::Harfbuzz lovedep::OpenAL lovedep::Modplug lovedep::Theora lovedep::Vorbis lovedep::Ogg lovedep::Zlib lovedep::Lua)
+love_group_projects(NAME "lovedep" TARGETS lua51 alcommon al-excommon harfbuzz-subset zlib)
+
 
 if(MSVC)
 	set_target_properties(liblove PROPERTIES RELEASE_OUTPUT_NAME "love" PDB_NAME "liblove" IMPORT_PREFIX "lib")
@@ -1983,6 +2039,7 @@ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Windows")
 	# CPack
 	###################################
 	install(TARGETS love lovec liblove RUNTIME DESTINATION .)
+	install(PROGRAMS $<TARGET_FILE:${MEGA_SDL3}> DESTINATION .)
 
 	# Our install script (and NSIS) doesn't fully support Windows ARM64 yet.
 	if(MEGA_ARM64)
@@ -2049,7 +2106,7 @@ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Windows")
 	set(CPACK_NSIS_EXECUTABLES_DIRECTORY .)
 	set(CPACK_NSIS_PACKAGE_NAME "LOVE")
 	set(CPACK_NSIS_DISPLAY_NAME "LOVE ${LOVE_VERSION_STR}")
-	set(CPACK_NSIS_MODIFY_PATH OFF)
+	set(CPACK_NSIS_MODIFY_PATH ON)
 
 	if(LOVE_X64)
 		set(CPACK_NSIS_INSTALL_ROOT "$PROGRAMFILES64")

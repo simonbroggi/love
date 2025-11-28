@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -337,7 +337,7 @@ protected:
 	Texture(Graphics *gfx, Texture *base, const ViewSettings &viewsettings);
 	virtual ~Texture();
 
-	void setGraphicsMemorySize(int64 size);
+	void updateGraphicsMemorySize(bool loaded);
 
 	void uploadImageData(love::image::ImageDataBase *d, int level, int slice, int x, int y);
 	virtual void uploadByteData(const void *data, size_t size, int level, int slice, const Rect &r) = 0;

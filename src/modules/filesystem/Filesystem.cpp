@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -20,6 +20,7 @@
 
 // LOVE
 #include "Filesystem.h"
+#include "NativeFile.h"
 #include "common/utf8.h"
 
 // Assume POSIX or Visual Studio.
@@ -37,6 +38,9 @@
 #elif defined(LOVE_LINUX)
 #include <unistd.h>
 #endif
+
+// C++17 std::filesystem
+#include <filesystem>
 
 namespace love
 {
@@ -62,6 +66,11 @@ void Filesystem::setAndroidSaveExternal(bool useExternal)
 bool Filesystem::isAndroidSaveExternal() const
 { 
 	return useExternal;
+}
+
+File *Filesystem::openNativeFile(const char *path, File::Mode mode) const
+{
+	return new NativeFile(path, mode);
 }
 
 FileData *Filesystem::newFileData(const void *data, size_t size, const char *filename) const
@@ -180,6 +189,18 @@ bool Filesystem::createRealDirectory(const std::string &path)
 	}
 
 	return true;
+}
+
+std::string Filesystem::canonicalizeRealPath(const std::string &p) const
+{
+	try
+	{
+		return std::filesystem::weakly_canonical(p).string();
+	}
+	catch (std::exception &)
+	{
+		return p;
+	}
 }
 
 std::string Filesystem::getExecutablePath() const

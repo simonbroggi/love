@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -55,6 +55,11 @@ public:
 	ptrdiff_t getHandle() const override;
 	ptrdiff_t getTexelBufferHandle() const override;
 
+	void postGPUWriteBarrier(VkCommandBuffer cmd);
+
+	VkAccessFlags getBarrierDstAccessFlags() const { return barrierDstAccessFlags; }
+	VkPipelineStageFlags getBarrierDstStageFlags() const { return barrierDstStageFlags; }
+
 private:
 
 	void clearInternal(size_t offset, size_t size) override;
@@ -73,6 +78,9 @@ private:
 	BufferUsageFlags usageFlags;
 	Range mappedRange;
 	bool coherent;
+
+	VkAccessFlags barrierDstAccessFlags = 0;
+	VkPipelineStageFlags barrierDstStageFlags = 0;
 };
 
 } // vulkan

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -30,7 +30,7 @@ namespace love
 namespace graphics
 {
 
-ShaderStage::ShaderStage(Graphics *gfx, ShaderStageType stage, const std::string &glsl, bool gles, const std::string &cachekey)
+ShaderStage::ShaderStage(Graphics */*gfx*/, ShaderStageType stage, const std::string &glsl, bool gles, const std::string &cachekey)
 	: stageType(stage)
 	, source(glsl)
 	, cacheKey(cachekey)
@@ -48,21 +48,17 @@ ShaderStage::ShaderStage(Graphics *gfx, ShaderStageType stage, const std::string
 
 	auto glslangShader = new glslang::TShader(glslangStage);
 
-	bool supportsGLSL3 = gfx->getCapabilities().features[Graphics::FEATURE_GLSL3];
-	int defaultversion = gles ? 100 : 120;
-	EProfile defaultprofile = ENoProfile;
+	int defaultversion = gles ? 300 : 330;
+	EProfile defaultprofile = gles ? EEsProfile : ECoreProfile;
 
 	const char *csrc = glsl.c_str();
 	int srclen = (int) glsl.length();
 	glslangShader->setStringsWithLengths(&csrc, &srclen, 1);
 
 	bool forcedefault = false;
-	if (source.find("#define LOVE_GLSL1_ON_GLSL3") != std::string::npos)
-		forcedefault = true;
+	bool forwardcompat = true;
 
-	bool forwardcompat = supportsGLSL3 && !forcedefault;
-
-	if (!glslangShader->parse(GetResources(), defaultversion, defaultprofile, forcedefault, forwardcompat, EShMsgSuppressWarnings))
+	if (!glslangShader->parse(GetResources(), defaultversion, defaultprofile, forcedefault, forwardcompat, (EShMessages)(EShMsgSuppressWarnings | EshMsgOverlappingLocations)))
 	{
 		const char *stagename = "unknown";
 		getConstant(stage, stagename);

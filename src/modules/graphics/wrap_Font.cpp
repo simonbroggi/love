@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -57,7 +57,9 @@ void luax_checkcoloredstring(lua_State *L, int idx, std::vector<love::font::Colo
 			}
 			else
 			{
-				coloredstr.str = luaL_checkstring(L, -1);
+				size_t strl = 0;
+				const char *str = luaL_checklstring(L, -1, &strl);
+				coloredstr.str.assign(str, strl);
 				strings.push_back(coloredstr);
 			}
 
@@ -66,7 +68,9 @@ void luax_checkcoloredstring(lua_State *L, int idx, std::vector<love::font::Colo
 	}
 	else
 	{
-		coloredstr.str = luaL_checkstring(L, idx);
+		size_t strl = 0;
+		const char *str = luaL_checklstring(L, idx, &strl);
+		coloredstr.str.assign(str, strl);
 		strings.push_back(coloredstr);
 	}
 }
@@ -107,16 +111,16 @@ int w_Font_getWrap(lua_State *L)
 	luax_checkcoloredstring(L, 2, text);
 
 	float wrap = (float) luaL_checknumber(L, 3);
-	int max_width = 0;
+	float max_width = 0;
 	std::vector<std::string> lines;
-	std::vector<int> widths;
+	std::vector<float> widths;
 
 	luax_catchexcept(L, [&]() { t->getWrap(text, wrap, lines, &widths); });
 
-	for (int width : widths)
+	for (float width : widths)
 		max_width = std::max(max_width, width);
 
-	lua_pushinteger(L, max_width);
+	lua_pushnumber(L, max_width);
 	lua_createtable(L, (int) lines.size(), 0);
 
 	for (int i = 0; i < (int) lines.size(); i++)

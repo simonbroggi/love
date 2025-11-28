@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -108,11 +108,14 @@ public:
 
 private:
 
+	void updateVertexAttributes(Graphics *gfx);
+
 	struct AttachedAttribute
 	{
 		StrongRef<Buffer> buffer;
 		StrongRef<Mesh> mesh;
 		int index;
+		int bindingIndex;
 	};
 
 	/**
@@ -135,6 +138,9 @@ private:
 
 	CommonFormat vertex_format;
 	size_t vertex_stride;
+
+	VertexAttributesID attributesID;
+	BufferBindings bufferBindings;
 
 	StrongRef<love::graphics::Buffer> array_buf;
 	uint8 *vertex_data;

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -64,6 +64,11 @@ public:
 	virtual int getProcessorCount() const = 0;
 
 	/**
+	 * Gets the amount of RAM configured in the system in MiB.
+	 **/
+	virtual int getMemorySize() const = 0;
+
+	/**
 	 * Replaces the contents of the system's text clipboard with a string.
 	 * @param text The clipboard text to set.
 	 **/
@@ -94,7 +99,7 @@ public:
 	 *
 	 * @return Whether the URL was opened successfully.
 	 **/
-	virtual bool openURL(const std::string &url) const;
+	virtual bool openURL(const std::string &url) const = 0;
 
 	/**
 	 * Vibrates for the specified amount of seconds.

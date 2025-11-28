@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -62,7 +62,7 @@
 #include <string>
 
 #ifdef LOVE_ANDROID
-#include <SDL.h>
+#include <SDL3/SDL.h>
 #include "common/android.h"
 #endif
 
@@ -104,6 +104,27 @@ static bool isAppCommonPath(Filesystem::CommonPath path)
 	default:
 		return false;
 	}
+}
+
+static bool isMounted(const std::string &path)
+{
+	char **mountedpaths = PHYSFS_getSearchPath();
+	if (mountedpaths == nullptr)
+		return false;
+
+	bool mounted = false;
+	for (char **p = mountedpaths; *p != nullptr; p++)
+	{
+		char *mountedpath = *p;
+		if (strcmp(path.c_str(), mountedpath) == 0)
+		{
+			mounted = true;
+			break;
+		}
+	}
+
+	PHYSFS_freeList(mountedpaths);
+	return mounted;
 }
 
 Filesystem::Filesystem()
@@ -172,9 +193,14 @@ bool Filesystem::setIdentity(const char *ident, bool appendToPath)
 			continue;
 
 		// If a file is still open, unmount will fail.
-		std::string fullPath = getFullCommonPath(p);
-		if (!fullPath.empty() && !PHYSFS_canUnmount(fullPath.c_str()))
-			return false;
+		std::string fullpath = getFullCommonPath(p);
+		
+		if (!fullpath.empty())
+		{
+			std::string canonpath = canonicalizeRealPath(fullpath);
+			if (!PHYSFS_canUnmount(canonpath.c_str()))
+				return false;
+		}
 	}
 
 	bool oldMountedCommonPaths[COMMONPATH_MAX_ENUM] = {false};
@@ -206,6 +232,8 @@ bool Filesystem::setIdentity(const char *ident, bool appendToPath)
 	// This is done so the save directory is only created on-demand.
 	if (!mountCommonPathInternal(COMMONPATH_APP_SAVEDIR, nullptr, MOUNT_PERMISSIONS_READWRITE, appendToPath, false))
 		saveDirectoryNeedsMounting = true;
+	else
+		saveDirectoryNeedsMounting = false;
 
 	// Mount any other app common paths with directory creation immediately
 	// instead of on-demand, since to get to this point they would have to be
@@ -237,7 +265,7 @@ bool Filesystem::setSource(const char *source)
 	if (!gameSource.empty())
 		return false;
 
-	std::string new_search_path = source;
+	std::string new_search_path = canonicalizeRealPath(source);
 
 #ifdef LOVE_ANDROID
 	if (!love::android::createStorageDirectories())
@@ -245,7 +273,6 @@ bool Filesystem::setSource(const char *source)
 
 	PHYSFS_Io *gameLoveIO;
 	bool hasFusedGame = love::android::checkFusedGame((void **) &gameLoveIO);
-	bool isAAssetMounted = false;
 
 	if (hasFusedGame)
 	{
@@ -267,29 +294,30 @@ bool Filesystem::setSource(const char *source)
 			}
 
 			// See love::android::initializeVirtualArchive()
-			new_search_path = "ASET.AASSET";
-			isAAssetMounted = true;
+			gameSource = "ASET.AASSET";
+			return true;
 		}
 	}
 
-	if (!isAAssetMounted)
+	try
 	{
-		// Is this love2d://fd/ URIs?
-		int fd = love::android::getFDFromLoveProtocol(new_search_path.c_str());
-		if (fd != -1)
+		// Is this content:// URIs?
+		auto io = (PHYSFS_Io *) love::android::getIOFromContentProtocol(source);
+
+		if (PHYSFS_mountIo(io, "LOVE.FD", nullptr, 0))
 		{
-			PHYSFS_Io *io = (PHYSFS_Io *) love::android::getIOFromFD(fd);
-
-			if (PHYSFS_mountIo(io, "LOVE.FD", nullptr, 0))
-			{
-				gameSource = new_search_path;
-				return true;
-			}
-
-			io->destroy(io);
+			gameSource = source;
+			return true;
 		}
+
+		io->destroy(io);
 	}
+	catch (const love::Exception &)
+	{}
 #endif
+
+	if (isMounted(new_search_path))
+		return false;
 
 	// Add the directory.
 	if (!PHYSFS_mount(new_search_path.c_str(), nullptr, 1))
@@ -395,10 +423,34 @@ bool Filesystem::mountFullPath(const char *archive, const char *mountpoint, Moun
 	if (!PHYSFS_isInit() || !archive)
 		return false;
 
-	if (permissions == MOUNT_PERMISSIONS_READWRITE)
-		return PHYSFS_mountRW(archive, mountpoint, appendToPath) != 0;
+	std::string canonarchive = canonicalizeRealPath(archive);
 
-	return PHYSFS_mount(archive, mountpoint, appendToPath) != 0;
+	if (isMounted(canonarchive))
+		return false;
+
+#ifdef LOVE_ANDROID
+	if (strncmp(archive, "content://", 10) == 0)
+	{
+		if (permissions == MOUNT_PERMISSIONS_READWRITE)
+			// Currently there's no way content:// URIs we got are for read-write.
+			// TODO: Re-evaluate this in the future, maybe?
+			return false;
+
+		auto io = (PHYSFS_Io *) love::android::getIOFromContentProtocol(archive);
+		if (!io)
+			return false;
+
+		if (PHYSFS_mountIo(io, canonarchive.c_str(), mountpoint, appendToPath))
+			return true;
+
+		io->destroy(io);
+	}
+#endif
+
+	if (permissions == MOUNT_PERMISSIONS_READWRITE)
+		return PHYSFS_mountRW(canonarchive.c_str(), mountpoint, appendToPath) != 0;
+
+	return PHYSFS_mount(canonarchive.c_str(), mountpoint, appendToPath) != 0;
 }
 
 bool Filesystem::mountCommonPathInternal(CommonPath path, const char *mountpoint, MountPermissions permissions, bool appendToPath, bool createDir)
@@ -431,6 +483,9 @@ bool Filesystem::mountCommonPath(CommonPath path, const char *mountpoint, MountP
 bool Filesystem::mount(Data *data, const char *archivename, const char *mountpoint, bool appendToPath)
 {
 	if (!PHYSFS_isInit())
+		return false;
+
+	if (isMounted(archivename))
 		return false;
 
 	if (PHYSFS_mountMemory(data->getData(), data->getSize(), nullptr, archivename, mountpoint, appendToPath) != 0)
@@ -474,10 +529,12 @@ bool Filesystem::unmount(const char *archive)
 	realPath += LOVE_PATH_SEPARATOR;
 	realPath += archive;
 
-	if (PHYSFS_getMountPoint(realPath.c_str()) == nullptr)
+	std::string canonpath = canonicalizeRealPath(realPath.c_str());
+
+	if (PHYSFS_getMountPoint(canonpath.c_str()) == nullptr)
 		return false;
 
-	return PHYSFS_unmount(realPath.c_str()) != 0;
+	return PHYSFS_unmount(canonpath.c_str()) != 0;
 }
 
 bool Filesystem::unmountFullPath(const char *fullpath)
@@ -485,7 +542,9 @@ bool Filesystem::unmountFullPath(const char *fullpath)
 	if (!PHYSFS_isInit() || !fullpath)
 		return false;
 
-	return PHYSFS_unmount(fullpath) != 0;
+	std::string canonpath = canonicalizeRealPath(fullpath);
+
+	return PHYSFS_unmount(canonpath.c_str()) != 0;
 }
 
 bool Filesystem::unmount(CommonPath path)
@@ -552,7 +611,9 @@ std::string Filesystem::getFullCommonPath(CommonPath path)
 		else
 			suffix = std::string(LOVE_PATH_SEPARATOR LOVE_APPDATA_FOLDER LOVE_PATH_SEPARATOR) + saveIdentity;
 
+		// TODO: do we still need the normalize?
 		fullPaths[path] = normalize(rootpath + suffix);
+		fullPaths[path] = canonicalizeRealPath(fullPaths[path].c_str());
 
 		return fullPaths[path];
 	}
@@ -617,10 +678,10 @@ std::string Filesystem::getFullCommonPath(CommonPath path)
 #elif defined(LOVE_ANDROID)
 
 	std::string storagepath;
-	if (isAndroidSaveExternal())
-		storagepath = SDL_AndroidGetExternalStoragePath();
-	else
-		storagepath = SDL_AndroidGetInternalStoragePath();
+    if (isAndroidSaveExternal())
+        storagepath = SDL_GetAndroidExternalStoragePath();
+    else
+        storagepath = SDL_GetAndroidInternalStoragePath();
 
 	switch (path)
 	{
@@ -677,6 +738,9 @@ std::string Filesystem::getFullCommonPath(CommonPath path)
 
 #endif
 
+	if (!fullPaths[path].empty())
+		fullPaths[path] = canonicalizeRealPath(fullPaths[path].c_str());
+
 	return fullPaths[path];
 }
 
@@ -725,8 +789,6 @@ std::string Filesystem::getSourceBaseDirectory() const
 	if (source_len == 0)
 		return "";
 
-	// FIXME: This doesn't take into account parent and current directory
-	// symbols (i.e. '..' and '.')
 #ifdef LOVE_WINDOWS
 	// In windows, delimiters can be either '/' or '\'.
 	size_t base_end_pos = gameSource.find_last_of("/\\", source_len - 2);

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -44,6 +44,7 @@ namespace graphics
 {
 
 static bool gammaCorrect = false;
+static bool lowPowerPreferred = false;
 static bool debugMode = false;
 static bool debugModeQueried = false;
 
@@ -110,20 +111,28 @@ namespace opengl { extern love::graphics::Graphics *createInstance(); }
 namespace metal { extern love::graphics::Graphics *createInstance(); }
 #endif
 #ifdef LOVE_GRAPHICS_VULKAN
-namespace vulkan { extern love::graphics::Graphics* createInstance(); }
+namespace vulkan { extern love::graphics::Graphics *createInstance(); }
 #endif
 
 static const Renderer rendererOrder[] = {
 	RENDERER_METAL,
+#if defined(LOVE_ANDROID) || (defined(LOVE_WINDOWS) && defined(_M_ARM64))
+	// Don't prioritize Vulkan by default yet on Android - it needs more testing.
+	// Also don't prioritize Vulkan on Windows ARM64 because it doesn't work.
+	// See https://github.com/love2d/love/issues/2196
 	RENDERER_OPENGL,
 	RENDERER_VULKAN,
+#else
+	RENDERER_VULKAN,
+	RENDERER_OPENGL,
+#endif
 };
 
 static std::vector<Renderer> defaultRenderers =
 {
 	RENDERER_METAL,
-	RENDERER_OPENGL,
 	RENDERER_VULKAN,
+	RENDERER_OPENGL,
 };
 
 static std::vector<Renderer> _renderers = defaultRenderers;
@@ -141,6 +150,16 @@ const std::vector<Renderer> &getRenderers()
 void setRenderers(const std::vector<Renderer> &renderers)
 {
 	_renderers = renderers;
+}
+
+void setLowPowerPreferred(bool preferred)
+{
+	lowPowerPreferred = preferred;
+}
+
+bool isLowPowerPreferred()
+{
+	return lowPowerPreferred;
 }
 
 Graphics *Graphics::createInstance()
@@ -212,8 +231,10 @@ Graphics::Graphics(const char *name)
 	states.reserve(10);
 	states.push_back(DisplayState());
 
+	noAttributesID = registerVertexAttributes(VertexAttributes());
+
 	if (!Shader::initialize())
-		throw love::Exception("Shader support failed to initialize!");
+		throw love::Exception("Shader support failed to initialize.");
 }
 
 Graphics::~Graphics()
@@ -538,14 +559,16 @@ bool Graphics::validateShader(bool gles, const std::vector<std::string> &stagess
 	return Shader::validate(stages, err);
 }
 
-Texture *Graphics::getDefaultTexture(TextureType type, DataBaseType dataType)
+Texture *Graphics::getDefaultTexture(TextureType type, DataBaseType dataType, bool depthSample)
 {
-	Texture *tex = defaultTextures[type][dataType];
+	uint32 depthsampleindex = depthSample ? 1 : 0;
+	Texture *tex = defaultTextures[type][dataType][depthsampleindex];
 	if (tex != nullptr)
 		return tex;
 
 	Texture::Settings settings;
 	settings.type = type;
+	settings.readable.set(true);
 
 	switch (dataType)
 	{
@@ -559,6 +582,20 @@ Texture *Graphics::getDefaultTexture(TextureType type, DataBaseType dataType)
 	default:
 		settings.format = PIXELFORMAT_RGBA8_UNORM;
 		break;
+	}
+
+	if (depthSample)
+	{
+		settings.renderTarget = true;
+
+		if (isPixelFormatSupported(PIXELFORMAT_DEPTH16_UNORM, PIXELFORMATUSAGE_SAMPLE))
+			settings.format = PIXELFORMAT_DEPTH16_UNORM;
+		else if (isPixelFormatSupported(PIXELFORMAT_DEPTH24_UNORM, PIXELFORMATUSAGE_SAMPLE))
+			settings.format = PIXELFORMAT_DEPTH24_UNORM;
+		else if (isPixelFormatSupported(PIXELFORMAT_DEPTH32_FLOAT, PIXELFORMATUSAGE_SAMPLE))
+			settings.format = PIXELFORMAT_DEPTH32_FLOAT;
+		else // TODO?
+			settings.format = PIXELFORMAT_DEPTH24_UNORM;
 	}
 
 	std::string name = "default_";
@@ -578,16 +615,23 @@ Texture *Graphics::getDefaultTexture(TextureType type, DataBaseType dataType)
 	SamplerState s;
 	s.minFilter = s.magFilter = SamplerState::FILTER_NEAREST;
 	s.wrapU = s.wrapV = s.wrapW = SamplerState::WRAP_CLAMP;
+
+	if (depthSample)
+		s.depthSampleMode.set(COMPARE_ALWAYS);
+
 	tex->setSamplerState(s);
 
-	uint8 pixel[] = {255, 255, 255, 255};
-	if (isPixelFormatInteger(settings.format))
-		pixel[0] = pixel[1] = pixel[2] = pixel[3] = 1;
+	if (!depthSample)
+	{
+		uint8 pixel[] = {255, 255, 255, 255};
+		if (isPixelFormatInteger(settings.format))
+			pixel[0] = pixel[1] = pixel[2] = pixel[3] = 1;
 
-	for (int slice = 0; slice < (type == TEXTURE_CUBE ? 6 : 1); slice++)
-		tex->replacePixels(pixel, sizeof(pixel), slice, 0, {0, 0, 1, 1}, false);
+		for (int slice = 0; slice < (type == TEXTURE_CUBE ? 6 : 1); slice++)
+			tex->replacePixels(pixel, sizeof(pixel), slice, 0, {0, 0, 1, 1}, false);
+	}
 
-	defaultTextures[type][dataType] = tex;
+	defaultTextures[type][dataType][depthsampleindex] = tex;
 
 	return tex;
 }
@@ -647,9 +691,12 @@ void Graphics::releaseDefaultResources()
 	{
 		for (int dataType = 0; dataType < DATA_BASETYPE_MAX_ENUM; dataType++)
 		{
-			if (defaultTextures[type][dataType])
-				defaultTextures[type][dataType]->release();
-			defaultTextures[type][dataType] = nullptr;
+			for (int depthsample = 0; depthsample < 2; depthsample++)
+			{
+				if (defaultTextures[type][dataType][depthsample])
+					defaultTextures[type][dataType][depthsample]->release();
+				defaultTextures[type][dataType][depthsample] = nullptr;
+			}
 		}
 	}
 
@@ -676,10 +723,10 @@ Texture *Graphics::getTextureOrDefaultForActiveShader(Texture *tex)
 	{
 		auto texinfo = shader->getMainTextureInfo();
 		if (texinfo != nullptr && texinfo->textureType != TEXTURE_MAX_ENUM)
-			return getDefaultTexture(texinfo->textureType, texinfo->dataBaseType);
+			return getDefaultTexture(texinfo->textureType, texinfo->dataBaseType, texinfo->isDepthSampler);
 	}
 
-	return getDefaultTexture(TEXTURE_2D, DATA_BASETYPE_FLOAT);
+	return getDefaultTexture(TEXTURE_2D, DATA_BASETYPE_FLOAT, false);
 }
 
 void Graphics::validateStencilState(const StencilState &s) const
@@ -1025,30 +1072,12 @@ void Graphics::setRenderTargets(const RenderTargets &rts)
 	if (rtcount > capabilities.limits[LIMIT_RENDER_TARGETS])
 		throw love::Exception("This system can't simultaneously render to %d textures.", rtcount);
 
-	bool multiformatsupported = capabilities.features[FEATURE_MULTI_RENDER_TARGET_FORMATS];
-
-	PixelFormat firstcolorformat = PIXELFORMAT_UNKNOWN;
-	if (!rts.colors.empty())
-		firstcolorformat = rts.colors[0].texture->getPixelFormat();
-
-	if (!firsttex->isRenderTarget())
-		throw love::Exception("Texture must be created as a render target to be used in setRenderTargets.");
-
-	if (isPixelFormatDepthStencil(firstcolorformat))
-		throw love::Exception("Depth/stencil format textures must be used with the 'depthstencil' field of the table passed into setRenderTargets.");
-
-	if (firsttarget.mipmap < 0 || firsttarget.mipmap >= firsttex->getMipmapCount())
-		throw love::Exception("Invalid mipmap level %d.", firsttarget.mipmap + 1);
-
-	if (!firsttex->isValidSlice(firsttarget.slice, firsttarget.mipmap))
-		throw love::Exception("Invalid slice index: %d.", firsttarget.slice + 1);
-
-	bool hasSRGBtexture = isPixelFormatSRGB(firstcolorformat);
+	bool hasSRGBtexture = false;
 	int pixelw = firsttex->getPixelWidth(firsttarget.mipmap);
 	int pixelh = firsttex->getPixelHeight(firsttarget.mipmap);
 	int reqmsaa = firsttex->getRequestedMSAA();
 
-	for (int i = 1; i < rtcount; i++)
+	for (int i = 0; i < rtcount; i++)
 	{
 		Texture *c = rts.colors[i].texture;
 		PixelFormat format = c->getPixelFormat();
@@ -1056,7 +1085,7 @@ void Graphics::setRenderTargets(const RenderTargets &rts)
 		int slice = rts.colors[i].slice;
 
 		if (!c->isRenderTarget())
-			throw love::Exception("Texture must be created as a render target to be used in setRenderTargets.");
+			throw love::Exception("Texture must be created as a canvas to be used in setCanvas.");
 
 		if (mip < 0 || mip >= c->getMipmapCount())
 			throw love::Exception("Invalid mipmap level %d.", mip + 1);
@@ -1067,14 +1096,11 @@ void Graphics::setRenderTargets(const RenderTargets &rts)
 		if (c->getPixelWidth(mip) != pixelw || c->getPixelHeight(mip) != pixelh)
 			throw love::Exception("All textures must have the same pixel dimensions.");
 
-		if (!multiformatsupported && format != firstcolorformat)
-			throw love::Exception("This system doesn't support multi-render-target rendering with different texture formats.");
-
 		if (c->getRequestedMSAA() != reqmsaa)
 			throw love::Exception("All textures must have the same MSAA value.");
 
 		if (isPixelFormatDepthStencil(format))
-			throw love::Exception("Depth/stencil format textures must be used with the 'depthstencil' field of the table passed into setRenderTargets.");
+			throw love::Exception("Depth/stencil format textures must be used with the 'depthstencil' field of the table passed into setCanvas.");
 
 		if (isPixelFormatSRGB(format))
 			hasSRGBtexture = true;
@@ -1087,10 +1113,10 @@ void Graphics::setRenderTargets(const RenderTargets &rts)
 		int slice = rts.depthStencil.slice;
 
 		if (!c->isRenderTarget())
-			throw love::Exception("Texture must be created as a render target to be used in setRenderTargets.");
+			throw love::Exception("Texture must be created as a canvas to be used in setCanvas.");
 
 		if (!isPixelFormatDepthStencil(c->getPixelFormat()))
-			throw love::Exception("Only depth/stencil format textures can be used with the 'depthstencil' field of the table passed into setRenderTargets.");
+			throw love::Exception("Only depth/stencil format textures can be used with the 'depthstencil' field of the table passed into setCanvas.");
 
 		if (c->getPixelWidth(mip) != pixelw || c->getPixelHeight(mip) != pixelh)
 			throw love::Exception("All Textures must have the same pixel dimensions.");
@@ -1114,13 +1140,40 @@ void Graphics::setRenderTargets(const RenderTargets &rts)
 
 		PixelFormat dsformat = PIXELFORMAT_STENCIL8;
 		if (wantsdepth && wantsstencil)
-			dsformat = PIXELFORMAT_DEPTH24_UNORM_STENCIL8;
-		else if (wantsdepth && isPixelFormatSupported(PIXELFORMAT_DEPTH24_UNORM, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
-			dsformat = PIXELFORMAT_DEPTH24_UNORM;
+		{
+			if (isPixelFormatSupported(PIXELFORMAT_DEPTH24_UNORM_STENCIL8, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH24_UNORM_STENCIL8;
+			else if (isPixelFormatSupported(PIXELFORMAT_DEPTH32_FLOAT_STENCIL8, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH32_FLOAT_STENCIL8;
+			else
+				throw love::Exception("Combined depth and stencil buffers are not supported on this system.");
+		}
 		else if (wantsdepth)
-			dsformat = PIXELFORMAT_DEPTH16_UNORM;
+		{
+			if (isPixelFormatSupported(PIXELFORMAT_DEPTH24_UNORM, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH24_UNORM;
+			else if (isPixelFormatSupported(PIXELFORMAT_DEPTH32_FLOAT, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH32_FLOAT;
+			else if (isPixelFormatSupported(PIXELFORMAT_DEPTH16_UNORM, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH16_UNORM;
+			else if (isPixelFormatSupported(PIXELFORMAT_DEPTH24_UNORM_STENCIL8, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH24_UNORM_STENCIL8;
+			else if (isPixelFormatSupported(PIXELFORMAT_DEPTH32_FLOAT_STENCIL8, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH32_FLOAT_STENCIL8;
+			else
+				throw love::Exception("Depth buffers are not supported on this system.");
+		}
 		else if (wantsstencil)
-			dsformat = PIXELFORMAT_STENCIL8;
+		{
+			if (isPixelFormatSupported(PIXELFORMAT_STENCIL8, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_STENCIL8;
+			else if (isPixelFormatSupported(PIXELFORMAT_DEPTH24_UNORM_STENCIL8, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH24_UNORM_STENCIL8;
+			else if (isPixelFormatSupported(PIXELFORMAT_DEPTH32_FLOAT_STENCIL8, PIXELFORMATUSAGEFLAGS_RENDERTARGET))
+				dsformat = PIXELFORMAT_DEPTH32_FLOAT_STENCIL8;
+			else
+				throw love::Exception("Stencil buffers are not supported on this system.");
+		}
 
 		// We want setRenderTargetsInternal to have a pointer to the temporary RT,
 		// but we don't want to directly store it in the main graphics state.
@@ -1408,6 +1461,29 @@ void Graphics::updatePendingReadbacks()
 	}
 }
 
+VertexAttributesID Graphics::registerVertexAttributes(const VertexAttributes &attributes)
+{
+	for (size_t i = 0; i < vertexAttributesDatabase.size(); i++)
+	{
+		if (attributes == vertexAttributesDatabase[i])
+			return { (int)i + 1 };
+	}
+
+	vertexAttributesDatabase.push_back(attributes);
+	return { (int)vertexAttributesDatabase.size() };
+}
+
+bool Graphics::findVertexAttributes(VertexAttributesID id, VertexAttributes &attributes)
+{
+	int index = id.id - 1;
+
+	if (index < 0 || index >= (int)vertexAttributesDatabase.size())
+		return false;
+
+	attributes = vertexAttributesDatabase[index];
+	return true;
+}
+
 void Graphics::intersectScissor(const Rect &rect)
 {
 	Rect currect = states.back().scissorRect;
@@ -1584,9 +1660,6 @@ void Graphics::captureScreenshot(const ScreenshotInfo &info)
 
 void Graphics::copyBuffer(Buffer *source, Buffer *dest, size_t sourceoffset, size_t destoffset, size_t size)
 {
-	if (!capabilities.features[FEATURE_COPY_BUFFER])
-		throw love::Exception("Buffer copying is not supported on this system.");
-
 	Range sourcerange(sourceoffset, size);
 	Range destrange(destoffset, size);
 
@@ -1620,9 +1693,6 @@ void Graphics::copyTextureToBuffer(Texture *source, Buffer *dest, int slice, int
 	{
 		if (!source->isRenderTarget())
 			throw love::Exception("Copying a non-render target Texture to a Buffer is not supported on this system.");
-
-		if (!capabilities.features[FEATURE_COPY_RENDER_TARGET_TO_BUFFER])
-			throw love::Exception("Copying a render target Texture to a Buffer is not supported on this system.");
 	}
 
 	PixelFormat format = source->getPixelFormat();
@@ -1708,9 +1778,6 @@ void Graphics::copyTextureToBuffer(Texture *source, Buffer *dest, int slice, int
 
 void Graphics::copyBufferToTexture(Buffer *source, Texture *dest, size_t sourceoffset, int sourcewidth, int slice, int mipmap, const Rect &rect)
 {
-	if (!capabilities.features[FEATURE_COPY_BUFFER_TO_TEXTURE])
-		throw love::Exception("Copying a Buffer to a Texture is not supported on this system.");
-
 	if (source->getDataUsage() == BUFFERDATAUSAGE_READBACK)
 		throw love::Exception("Buffers created with 'readback' data usage cannot be used as a copy source.");
 
@@ -2026,14 +2093,23 @@ void Graphics::flushBatchedDraws()
 	VertexAttributes attributes;
 	BufferBindings buffers;
 
+	VertexAttributesID attributesID = sbstate.attributesIDs[(int)sbstate.formats[0]][(int)sbstate.formats[1]];
+
+	if (!findVertexAttributes(attributesID, attributes))
+	{
+		for (int i = 0; i < 2; i++)
+			attributes.setCommonFormat(sbstate.formats[i], (uint8)i);
+		
+		attributesID = registerVertexAttributes(attributes);
+		sbstate.attributesIDs[(int)sbstate.formats[0]][(int)sbstate.formats[1]] = attributesID;
+	}
+
 	size_t usedsizes[3] = {0, 0, 0};
 
 	for (int i = 0; i < 2; i++)
 	{
 		if (sbstate.formats[i] == CommonFormat::NONE)
 			continue;
-
-		attributes.setCommonFormat(sbstate.formats[i], (uint8) i);
 
 		usedsizes[i] = getFormatStride(sbstate.formats[i]) * sbstate.vertexCount;
 
@@ -2057,7 +2133,7 @@ void Graphics::flushBatchedDraws()
 	{
 		usedsizes[2] = sizeof(uint16) * sbstate.indexCount;
 
-		DrawIndexedCommand cmd(&attributes, &buffers, sbstate.indexBuffer);
+		DrawIndexedCommand cmd(attributesID, &buffers, sbstate.indexBuffer);
 		cmd.primitiveType = sbstate.primitiveMode;
 		cmd.indexCount = sbstate.indexCount;
 		cmd.indexType = INDEX_UINT16;
@@ -2069,7 +2145,7 @@ void Graphics::flushBatchedDraws()
 	}
 	else
 	{
-		DrawCommand cmd(&attributes, &buffers);
+		DrawCommand cmd(attributesID, &buffers);
 		cmd.primitiveType = sbstate.primitiveMode;
 		cmd.vertexStart = 0;
 		cmd.vertexCount = sbstate.vertexCount;
@@ -2152,9 +2228,6 @@ void Graphics::drawFromShader(PrimitiveType primtype, int vertexcount, int insta
 
 	flushBatchedDraws();
 
-	if (!capabilities.features[FEATURE_GLSL3])
-		throw love::Exception("drawFromShader is not supported on this system (GLSL3 support is required.)");
-
 	if (Shader::isDefaultActive() || !Shader::current)
 		throw love::Exception("drawFromShader can only be used with a custom shader.");
 
@@ -2163,10 +2236,8 @@ void Graphics::drawFromShader(PrimitiveType primtype, int vertexcount, int insta
 
 	Shader::current->validateDrawState(primtype, maintexture);
 
-	VertexAttributes attributes;
 	BufferBindings buffers;
-
-	DrawCommand cmd(&attributes, &buffers);
+	DrawCommand cmd(noAttributesID, &buffers);
 
 	cmd.primitiveType = primtype;
 	cmd.vertexCount = vertexcount;
@@ -2179,9 +2250,6 @@ void Graphics::drawFromShader(PrimitiveType primtype, int vertexcount, int insta
 void Graphics::drawFromShader(Buffer *indexbuffer, int indexcount, int instancecount, int startindex, Texture *maintexture)
 {
 	flushBatchedDraws();
-
-	if (!capabilities.features[FEATURE_GLSL3])
-		throw love::Exception("drawFromShader is not supported on this system (GLSL3 support is required.)");
 
 	if (!(indexbuffer->getUsageFlags() & BUFFERUSAGEFLAG_INDEX))
 		throw love::Exception("The buffer passed to drawFromShader must be an index buffer.");
@@ -2200,10 +2268,8 @@ void Graphics::drawFromShader(Buffer *indexbuffer, int indexcount, int instancec
 
 	Shader::current->validateDrawState(PRIMITIVE_TRIANGLES, maintexture);
 
-	VertexAttributes attributes;
 	BufferBindings buffers;
-
-	DrawIndexedCommand cmd(&attributes, &buffers, indexbuffer);
+	DrawIndexedCommand cmd(noAttributesID, &buffers, indexbuffer);
 
 	cmd.primitiveType = PRIMITIVE_TRIANGLES;
 	cmd.indexCount = indexcount;
@@ -2231,10 +2297,8 @@ void Graphics::drawFromShaderIndirect(PrimitiveType primtype, Buffer *indirectar
 
 	Shader::current->validateDrawState(primtype, maintexture);
 
-	VertexAttributes attributes;
 	BufferBindings buffers;
-
-	DrawCommand cmd(&attributes, &buffers);
+	DrawCommand cmd(noAttributesID, &buffers);
 
 	cmd.primitiveType = primtype;
 	cmd.indirectBuffer = indirectargs;
@@ -2258,10 +2322,8 @@ void Graphics::drawFromShaderIndirect(Buffer *indexbuffer, Buffer *indirectargs,
 
 	Shader::current->validateDrawState(PRIMITIVE_TRIANGLES, maintexture);
 
-	VertexAttributes attributes;
 	BufferBindings buffers;
-
-	DrawIndexedCommand cmd(&attributes, &buffers, indexbuffer);
+	DrawIndexedCommand cmd(noAttributesID, &buffers, indexbuffer);
 
 	cmd.primitiveType = PRIMITIVE_TRIANGLES;
 	cmd.indexType = getIndexDataType(indexbuffer->getDataMember(0).decl.format);
@@ -2891,10 +2953,9 @@ STRINGMAP_CLASS_END(Graphics, Graphics::LineJoin, Graphics::LINE_JOIN_MAX_ENUM, 
 
 STRINGMAP_CLASS_BEGIN(Graphics, Graphics::Feature, Graphics::FEATURE_MAX_ENUM, feature)
 {
-	{ "multirendertargetformats", Graphics::FEATURE_MULTI_RENDER_TARGET_FORMATS },
+	{ "multicanvasformats",       Graphics::FEATURE_MULTI_RENDER_TARGET_FORMATS },
 	{ "clampzero",                Graphics::FEATURE_CLAMP_ZERO           },
 	{ "clampone",                 Graphics::FEATURE_CLAMP_ONE            },
-	{ "blendminmax",              Graphics::FEATURE_BLEND_MINMAX         },
 	{ "lighten",                  Graphics::FEATURE_LIGHTEN              },
 	{ "fullnpot",                 Graphics::FEATURE_FULL_NPOT            },
 	{ "pixelshaderhighp",         Graphics::FEATURE_PIXEL_SHADER_HIGHP   },
@@ -2903,12 +2964,7 @@ STRINGMAP_CLASS_BEGIN(Graphics, Graphics::Feature, Graphics::FEATURE_MAX_ENUM, f
 	{ "glsl4",                    Graphics::FEATURE_GLSL4                },
 	{ "instancing",               Graphics::FEATURE_INSTANCING           },
 	{ "texelbuffer",              Graphics::FEATURE_TEXEL_BUFFER         },
-	{ "indexbuffer32bit",         Graphics::FEATURE_INDEX_BUFFER_32BIT   },
-	{ "copybuffer",               Graphics::FEATURE_COPY_BUFFER          },
-	{ "copybuffertotexture",      Graphics::FEATURE_COPY_BUFFER_TO_TEXTURE },
 	{ "copytexturetobuffer",      Graphics::FEATURE_COPY_TEXTURE_TO_BUFFER },
-	{ "copyrendertargettobuffer", Graphics::FEATURE_COPY_RENDER_TARGET_TO_BUFFER },
-	{ "mipmaprange",              Graphics::FEATURE_MIPMAP_RANGE         },
 	{ "indirectdraw",             Graphics::FEATURE_INDIRECT_DRAW        },
 }
 STRINGMAP_CLASS_END(Graphics, Graphics::Feature, Graphics::FEATURE_MAX_ENUM, feature)
@@ -2925,7 +2981,7 @@ STRINGMAP_CLASS_BEGIN(Graphics, Graphics::SystemLimit, Graphics::LIMIT_MAX_ENUM,
 	{ "threadgroupsx",           Graphics::LIMIT_THREADGROUPS_X             },
 	{ "threadgroupsy",           Graphics::LIMIT_THREADGROUPS_Y             },
 	{ "threadgroupsz",           Graphics::LIMIT_THREADGROUPS_Z             },
-	{ "rendertargets",           Graphics::LIMIT_RENDER_TARGETS             },
+	{ "multicanvas",             Graphics::LIMIT_RENDER_TARGETS             },
 	{ "texturemsaa",             Graphics::LIMIT_TEXTURE_MSAA               },
 	{ "anisotropy",              Graphics::LIMIT_ANISOTROPY                 },
 }

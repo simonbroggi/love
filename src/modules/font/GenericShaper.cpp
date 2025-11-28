@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -22,6 +22,8 @@
 #include "GenericShaper.h"
 #include "Rasterizer.h"
 #include "common/Optional.h"
+
+#include <algorithm>
 
 namespace love
 {
@@ -47,8 +49,9 @@ void GenericShaper::computeGlyphPositions(const ColoredCodepoints &codepoints, R
 
 	// Spacing counter and newline handling.
 	Vector2 curpos = offset;
+	float spacingremainder = 0;
 
-	int maxwidth = 0;
+	float maxwidth = 0;
 	uint32 prevglyph = 0;
 
 	if (positions)
@@ -86,11 +89,10 @@ void GenericShaper::computeGlyphPositions(const ColoredCodepoints &codepoints, R
 
 		if (g == '\n')
 		{
-			if (curpos.x > maxwidth)
-				maxwidth = (int)curpos.x;
+			maxwidth = std::max(maxwidth, curpos.x);
 
 			// Wrap newline, but do not output a position for it.
-			curpos.y += floorf(getHeight() * getLineHeight() + 0.5f);
+			curpos.y += getCombinedHeight();
 			curpos.x = offset.x;
 			prevglyph = 0;
 			continue;
@@ -114,7 +116,7 @@ void GenericShaper::computeGlyphPositions(const ColoredCodepoints &codepoints, R
 		curpos.x += getKerning(prevglyph, g);
 
 		GlyphIndex glyphindex;
-		int advance = getGlyphAdvance(g, &glyphindex);
+		float advance = getGlyphAdvance(g, &glyphindex);
 
 		if (positions)
 			positions->push_back({ Vector2(curpos.x, curpos.y), glyphindex });
@@ -124,20 +126,23 @@ void GenericShaper::computeGlyphPositions(const ColoredCodepoints &codepoints, R
 
 		// Account for extra spacing given to space characters.
 		if (g == ' ' && extraspacing != 0.0f)
-			curpos.x = floorf(curpos.x + extraspacing);
+		{
+			spacingremainder += fmod(extraspacing, 1);
+			curpos.x += floorf(extraspacing) + floorf(spacingremainder);
+			spacingremainder = fmod(spacingremainder, 1);
+		}
 
 		prevglyph = g;
 	}
 
-	if (curpos.x > maxwidth)
-		maxwidth = (int)curpos.x;
+	maxwidth = std::max(maxwidth, curpos.x);
 
 	if (info != nullptr)
 	{
 		info->width = maxwidth - offset.x;
 		info->height = curpos.y - offset.y;
 		if (curpos.x > offset.x)
-			info->height += floorf(getHeight() * getLineHeight() + 0.5f);
+			info->height += getCombinedHeight();
 	}
 }
 

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -41,7 +41,6 @@ namespace opengl
 Shader::Shader(StrongRef<love::graphics::ShaderStage> stages[SHADERSTAGE_MAX_ENUM], const CompileOptions &options)
 	: love::graphics::Shader(stages, options)
 	, program(0)
-	, splitUniformsPerDraw(false)
 	, builtinUniforms()
 	, builtinUniformInfo()
 {
@@ -158,7 +157,7 @@ void Shader::mapActiveUniforms()
 			else if ((u.access & ACCESS_READ) != 0)
 				binding.access = GL_READ_ONLY;
 
-			auto fmt = OpenGL::convertPixelFormat(u.storageTextureFormat, false);
+			auto fmt = OpenGL::convertPixelFormat(u.storageTextureFormat);
 			binding.internalFormat = fmt.internalformat;
 
 			for (int i = 0; i < u.count; i++)
@@ -282,11 +281,6 @@ void Shader::mapActiveUniforms()
 bool Shader::loadVolatile()
 {
 	OpenGL::TempDebugGroup debuggroup("Shader load");
-
-	// love::graphics::Shader sets up the shader code-side of this.
-	auto gfx = Module::getInstance<love::graphics::Graphics>(Module::M_GRAPHICS);
-	if (gfx != nullptr)
-		splitUniformsPerDraw = !gfx->getCapabilities().features[Graphics::FEATURE_PIXEL_SHADER_HIGHP];
 
 	// zero out active texture list
 	textureUnits.clear();
@@ -559,171 +553,76 @@ void Shader::updateUniform(const UniformInfo *info, int count, bool internalupda
 	}
 }
 
-void Shader::sendTextures(const UniformInfo *info, love::graphics::Texture **textures, int count)
+void Shader::applyTexture(const UniformInfo *info, int i, love::graphics::Texture *texture, UniformType basetype, bool isdefault)
 {
-	Shader::sendTextures(info, textures, count, false);
-}
-
-void Shader::sendTextures(const UniformInfo *info, love::graphics::Texture **textures, int count, bool internalUpdate)
-{
-	bool issampler = info->baseType == UNIFORM_SAMPLER;
-	bool isstoragetex = info->baseType == UNIFORM_STORAGETEXTURE;
-
-	if (!issampler && !isstoragetex)
-		return;
-
 	bool shaderactive = current == this;
 
-	if (!internalUpdate && shaderactive)
-		flushBatchedDraws();
-
-	count = std::min(count, info->count);
-
-	// Bind the textures to the texture units.
-	for (int i = 0; i < count; i++)
+	if (basetype == UNIFORM_STORAGETEXTURE)
 	{
-		love::graphics::Texture *tex = textures[i];
-		bool isdefault = tex == nullptr;
+		GLuint gltex = (GLuint) texture->getHandle();
 
-		if (tex != nullptr)
+		int bindingindex = info->ints[i];
+		auto &binding = storageTextureBindings[bindingindex];
+
+		if (isdefault && (info->access & ACCESS_WRITE) != 0)
 		{
-			if (!validateTexture(info, tex, internalUpdate))
-				continue;
+			binding.texture = nullptr;
+			binding.gltexture = 0;
 		}
 		else
 		{
-			auto gfx = Module::getInstance<love::graphics::Graphics>(Module::M_GRAPHICS);
-			tex = gfx->getDefaultTexture(info->textureType, info->dataBaseType);
-		}
-
-		tex->retain();
-
-		int resourceindex = info->resourceIndex + i;
-
-		if (activeTextures[resourceindex] != nullptr)
-			activeTextures[resourceindex]->release();
-
-		activeTextures[resourceindex] = tex;
-
-		if (isstoragetex)
-		{
-			GLuint gltex = (GLuint) tex->getHandle();
-
-			int bindingindex = info->ints[i];
-			auto &binding = storageTextureBindings[bindingindex];
-
-			if (isdefault && (info->access & ACCESS_WRITE) != 0)
-			{
-				binding.texture = nullptr;
-				binding.gltexture = 0;
-			}
-			else
-			{
-				binding.texture = tex;
-				binding.gltexture = gltex;
-
-				if (shaderactive)
-					glBindImageTexture(bindingindex, binding.gltexture, 0, GL_TRUE, 0, binding.access, binding.internalFormat);
-			}
-		}
-		else
-		{
-			GLuint gltex = (GLuint) tex->getHandle();
-
-			int texunit = info->ints[i];
+			binding.texture = texture;
+			binding.gltexture = gltex;
 
 			if (shaderactive)
-				gl.bindTextureToUnit(info->textureType, gltex, texunit, false, false);
-
-			// Store texture id so it can be re-bound to the texture unit later.
-			textureUnits[texunit].texture = gltex;
+				glBindImageTexture(bindingindex, binding.gltexture, 0, GL_TRUE, 0, binding.access, binding.internalFormat);
 		}
+	}
+	else
+	{
+		GLuint gltex = (GLuint) texture->getHandle();
+
+		int texunit = info->ints[i];
+
+		if (shaderactive)
+			gl.bindTextureToUnit(info->textureType, gltex, texunit, false, false);
+
+		// Store texture id so it can be re-bound to the texture unit later.
+		textureUnits[texunit].texture = gltex;
 	}
 }
 
-void Shader::sendBuffers(const UniformInfo *info, love::graphics::Buffer **buffers, int count)
+void Shader::applyBuffer(const UniformInfo *info, int i, love::graphics::Buffer *buffer, UniformType basetype, bool isdefault)
 {
-	Shader::sendBuffers(info, buffers, count, false);
-}
-
-void Shader::sendBuffers(const UniformInfo *info, love::graphics::Buffer **buffers, int count, bool internalUpdate)
-{
-	bool texelbinding = info->baseType == UNIFORM_TEXELBUFFER;
-	bool storagebinding = info->baseType == UNIFORM_STORAGEBUFFER;
-
-	if (!texelbinding && !storagebinding)
-		return;
-
 	bool shaderactive = current == this;
 
-	if (!internalUpdate && shaderactive)
-		flushBatchedDraws();
-
-	count = std::min(count, info->count);
-
-	// Bind the textures to the texture units.
-	for (int i = 0; i < count; i++)
+	if (basetype == UNIFORM_TEXELBUFFER)
 	{
-		love::graphics::Buffer *buffer = buffers[i];
-		bool isdefault = buffer == nullptr;
+		GLuint gltex = (GLuint) buffer->getTexelBufferHandle();
+		int texunit = info->ints[i];
 
-		if (buffer != nullptr)
-		{
-			if (!validateBuffer(info, buffer, internalUpdate))
-				continue;
-		}
-		else
-		{
-			auto gfx = Module::getInstance<love::graphics::Graphics>(Module::M_GRAPHICS);
-			if (texelbinding)
-				buffer = gfx->getDefaultTexelBuffer(info->dataBaseType);
-			else
-				buffer = gfx->getDefaultStorageBuffer();
-		}
+		if (shaderactive)
+			gl.bindBufferTextureToUnit(gltex, texunit, false, false);
 
-		buffer->retain();
-
-		int resourceindex = info->resourceIndex + i;
-
-		if (activeBuffers[resourceindex] != nullptr)
-			activeBuffers[resourceindex]->release();
-
-		activeBuffers[resourceindex] = buffer;
-
-		if (texelbinding)
-		{
-			GLuint gltex = (GLuint) buffer->getTexelBufferHandle();
-			int texunit = info->ints[i];
-
-			if (shaderactive)
-				gl.bindBufferTextureToUnit(gltex, texunit, false, false);
-
-			// Store texture id so it can be re-bound to the texture unit later.
-			textureUnits[texunit].texture = gltex;
-		}
-		else if (storagebinding)
-		{
-			GLuint glbuffer = (GLuint)buffer->getHandle();
-			int bindingindex = info->ints[i];
-
-			if (shaderactive)
-				gl.bindIndexedBuffer(glbuffer, BUFFERUSAGE_SHADER_STORAGE, bindingindex);
-
-			auto activeindex = storageBufferBindingIndexToActiveBinding[bindingindex];
-
-			if (activeindex.first >= 0)
-				activeStorageBufferBindings[activeindex.first].buffer = glbuffer;
-
-			if (activeindex.second >= 0)
-				activeWritableStorageBuffers[activeindex.second] = isdefault ? nullptr : buffer;
-		}
+		// Store texture id so it can be re-bound to the texture unit later.
+		textureUnits[texunit].texture = gltex;
 	}
-}
+	else if (basetype == UNIFORM_STORAGEBUFFER)
+	{
+		GLuint glbuffer = (GLuint)buffer->getHandle();
+		int bindingindex = info->ints[i];
 
-void Shader::flushBatchedDraws() const
-{
-	if (current == this)
-		Graphics::flushBatchedDrawsGlobal();
+		if (shaderactive)
+			gl.bindIndexedBuffer(glbuffer, BUFFERUSAGE_SHADER_STORAGE, bindingindex);
+
+		auto activeindex = storageBufferBindingIndexToActiveBinding[bindingindex];
+
+		if (activeindex.first >= 0)
+			activeStorageBufferBindings[activeindex.first].buffer = glbuffer;
+
+		if (activeindex.second >= 0)
+			activeWritableStorageBuffers[activeindex.second] = isdefault ? nullptr : buffer;
+	}
 }
 
 ptrdiff_t Shader::getHandle() const
@@ -743,25 +642,6 @@ int Shader::getVertexAttributeIndex(const std::string &name)
 	return location;
 }
 
-void Shader::setVideoTextures(love::graphics::Texture *ytexture, love::graphics::Texture *cbtexture, love::graphics::Texture *crtexture)
-{
-	const BuiltinUniform builtins[3] = {
-		BUILTIN_TEXTURE_VIDEO_Y,
-		BUILTIN_TEXTURE_VIDEO_CB,
-		BUILTIN_TEXTURE_VIDEO_CR,
-	};
-
-	love::graphics::Texture *textures[3] = {ytexture, cbtexture, crtexture};
-
-	for (int i = 0; i < 3; i++)
-	{
-		const UniformInfo *info = builtinUniformInfo[builtins[i]];
-
-		if (info != nullptr)
-			sendTextures(info, &textures[i], 1, true);
-	}
-}
-
 void Shader::updateBuiltinUniforms(love::graphics::Graphics *gfx, int viewportW, int viewportH)
 {
 	if (current != this)
@@ -774,25 +654,8 @@ void Shader::updateBuiltinUniforms(love::graphics::Graphics *gfx, int viewportW,
 	data.transformMatrix = gfx->getTransform();
 	data.projectionMatrix = gfx->getDeviceProjection();
 
-	// The normal matrix is the transpose of the inverse of the rotation portion
-	// (top-left 3x3) of the transform matrix.
-	{
-		Matrix3 normalmatrix = Matrix3(data.transformMatrix).transposedInverse();
-		const float *e = normalmatrix.getElements();
-		for (int i = 0; i < 3; i++)
-		{
-			data.normalMatrix[i].x = e[i * 3 + 0];
-			data.normalMatrix[i].y = e[i * 3 + 1];
-			data.normalMatrix[i].z = e[i * 3 + 2];
-			data.normalMatrix[i].w = 0.0f;
-		}
-	}
-
-	// Store DPI scale in an unused component of another vector.
-	data.normalMatrix[0].w = (float) gfx->getCurrentDPIScale();
-
-	// Same with point size.
-	data.normalMatrix[1].w = gfx->getPointSize();
+	data.scaleParams.x = (float) gfx->getCurrentDPIScale();
+	data.scaleParams.y = gfx->getPointSize();
 
 	// Users expect to work with y-up NDC, y-down pixel coordinates and textures
 	// (see graphics/Shader.h).
@@ -830,27 +693,9 @@ void Shader::updateBuiltinUniforms(love::graphics::Graphics *gfx, int viewportW,
 	data.constantColor = gfx->getColor();
 	gammaCorrectColor(data.constantColor);
 
-	// This branch is to avoid always declaring the whole array as highp in the
-	// vertex shader and mediump in the pixel shader for love's default shaders,
-	// on systems that don't support highp in pixel shaders. The default shaders
-	// use the transform matrices in vertex shaders and screen size params in
-	// pixel shaders. If there's a single array containing both and each shader
-	// stage declares a different precision, that's a compile error.
-	if (splitUniformsPerDraw)
-	{
-		GLint location = builtinUniforms[BUILTIN_UNIFORMS_PER_DRAW];
-		if (location >= 0)
-			glUniform4fv(location, 13, (const GLfloat *) &data);
-		GLint location2 = builtinUniforms[BUILTIN_UNIFORMS_PER_DRAW_2];
-		if (location2 >= 0)
-			glUniform4fv(location2, 1, (const GLfloat *) &data.screenSizeParams);
-	}
-	else
-	{
-		GLint location = builtinUniforms[BUILTIN_UNIFORMS_PER_DRAW];
-		if (location >= 0)
-			glUniform4fv(location, 14, (const GLfloat *) &data);
-	}
+	GLint location = builtinUniforms[BUILTIN_UNIFORMS_PER_DRAW];
+	if (location >= 0)
+		glUniform4fv(location, 12, (const GLfloat *) &data);
 }
 
 } // opengl

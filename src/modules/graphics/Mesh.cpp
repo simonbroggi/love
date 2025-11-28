@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -109,17 +109,25 @@ Mesh::Mesh(const std::vector<Mesh::BufferAttribute> &attributes, PrimitiveType d
 	attachedAttributes = attributes;
 	vertexCount = attachedAttributes.size() > 0 ? LOVE_UINT32_MAX : 0;
 
-	auto gfx = Module::getInstance<Graphics>(Module::M_GRAPHICS);
-
 	for (int i = 0; i < (int) attachedAttributes.size(); i++)
 	{
 		auto &attrib = attachedAttributes[i];
 
-		finalizeAttribute(gfx, attrib);
+		finalizeAttribute(attrib);
 
-		int attributeIndex = getAttachedAttributeIndex(attrib.name);
-		if (attributeIndex != i && attributeIndex != -1)
-			throw love::Exception("Duplicate vertex attribute name: %s", attrib.name.c_str());
+		if (attrib.bindingLocation >= 0)
+		{
+			int attributeIndex = getAttachedAttributeIndex(attrib.bindingLocation);
+			if (attributeIndex != i && attributeIndex != -1)
+				throw love::Exception("Duplicate vertex attribute binding location: %d", attrib.bindingLocation);
+		}
+
+		if (!attrib.name.empty())
+		{
+			int attributeIndex = getAttachedAttributeIndex(attrib.name);
+			if (attributeIndex != i && attributeIndex != -1)
+				throw love::Exception("Duplicate vertex attribute name: %s", attrib.name.c_str());
+		}
 
 		vertexCount = std::min(vertexCount, attrib.buffer->getArrayLength());
 	}
@@ -139,11 +147,28 @@ void Mesh::setupAttachedAttributes()
 	for (size_t i = 0; i < vertexFormat.size(); i++)
 	{
 		const std::string &name = vertexFormat[i].decl.name;
+		int bindingLocation = vertexFormat[i].decl.bindingLocation;
 
-		if (getAttachedAttributeIndex(name) != -1)
-			throw love::Exception("Duplicate vertex attribute name: %s", name.c_str());
+		if (bindingLocation >= 0)
+		{
+			if (getAttachedAttributeIndex(bindingLocation) != -1)
+				throw love::Exception("Duplicate vertex attribute binding location: %d", bindingLocation);
+		}
 
-		attachedAttributes.push_back({name, vertexBuffer, nullptr, name, (int) i, 0, STEP_PER_VERTEX, true});
+		if (!name.empty())
+		{
+			if (getAttachedAttributeIndex(name) != -1)
+				throw love::Exception("Duplicate vertex attribute name: %s", name.c_str());
+		}
+
+		if (bindingLocation < 0)
+		{
+			BuiltinVertexAttribute builtinattrib;
+			if (getConstant(name.c_str(), builtinattrib))
+				bindingLocation = (int)builtinattrib;
+		}
+
+		attachedAttributes.push_back({name, vertexBuffer, nullptr, name, bindingLocation, (int) i, 0, STEP_PER_VERTEX, bindingLocation, true});
 	}
 }
 
@@ -158,22 +183,52 @@ int Mesh::getAttachedAttributeIndex(const std::string &name) const
 	return -1;
 }
 
-void Mesh::finalizeAttribute(Graphics *gfx, BufferAttribute &attrib) const
+int Mesh::getAttachedAttributeIndex(int bindingLocation) const
+{
+	for (int i = 0; i < (int)attachedAttributes.size(); i++)
+	{
+		if (attachedAttributes[i].bindingLocation == bindingLocation)
+			return i;
+	}
+
+	return -1;
+}
+
+void Mesh::finalizeAttribute(BufferAttribute &attrib) const
 {
 	if ((attrib.buffer->getUsageFlags() & BUFFERUSAGEFLAG_VERTEX) == 0)
 		throw love::Exception("Buffer must be created with vertex buffer support to be used as a Mesh vertex attribute.");
 
-	if (attrib.step == STEP_PER_INSTANCE && !gfx->getCapabilities().features[Graphics::FEATURE_INSTANCING])
-		throw love::Exception("Vertex attribute instancing is not supported on this system.");
-
 	if (attrib.startArrayIndex < 0 || attrib.startArrayIndex >= (int)attrib.buffer->getArrayLength())
 		throw love::Exception("Invalid start array index %d.", attrib.startArrayIndex + 1);
 
-	int indexInBuffer = attrib.buffer->getDataMemberIndex(attrib.nameInBuffer);
-	if (indexInBuffer < 0)
-		throw love::Exception("Buffer does not have a vertex attribute with name '%s'.", attrib.nameInBuffer.c_str());
+	if (attrib.bindingLocationInBuffer >= 0)
+	{
+		int indexInBuffer = attrib.buffer->getDataMemberIndex(attrib.bindingLocationInBuffer);
+		if (indexInBuffer < 0)
+			throw love::Exception("Buffer does not have a vertex attribute with binding location %d.", attrib.bindingLocationInBuffer);
+		attrib.indexInBuffer = indexInBuffer;
+	}
+	else
+	{
+		int indexInBuffer = attrib.buffer->getDataMemberIndex(attrib.nameInBuffer);
+		if (indexInBuffer < 0)
+			throw love::Exception("Buffer does not have a vertex attribute with name '%s'.", attrib.nameInBuffer.c_str());
+		attrib.indexInBuffer = indexInBuffer;
+	}
 
-	attrib.indexInBuffer = indexInBuffer;
+	if (attrib.bindingLocation < 0)
+		attrib.bindingLocation = attrib.buffer->getDataMember(attrib.indexInBuffer).decl.bindingLocation;
+
+	if (attrib.bindingLocation < 0)
+	{
+		BuiltinVertexAttribute builtinattrib;
+		if (getConstant(attrib.name.c_str(), builtinattrib))
+			attrib.bindingLocation = (int)builtinattrib;
+	}
+
+	if (attrib.bindingLocation >= (int) VertexAttributes::MAX || (attrib.bindingLocation < 0 && attrib.name.empty()))
+		throw love::Exception("Vertex attributes must have a valid binding location value within [0, %d).", VertexAttributes::MAX);
 }
 
 void *Mesh::checkVertexDataOffset(size_t vertindex, size_t *byteoffset)
@@ -218,6 +273,7 @@ void Mesh::setAttributeEnabled(const std::string &name, bool enable)
 		throw love::Exception("Mesh does not have an attached vertex attribute named '%s'", name.c_str());
 
 	attachedAttributes[index].enabled = enable;
+	attributesID.invalidate();
 }
 
 bool Mesh::isAttributeEnabled(const std::string &name) const
@@ -229,12 +285,29 @@ bool Mesh::isAttributeEnabled(const std::string &name) const
 	return attachedAttributes[index].enabled;
 }
 
+void Mesh::setAttributeEnabled(int bindingLocation, bool enable)
+{
+	int index = getAttachedAttributeIndex(bindingLocation);
+	if (index == -1)
+		throw love::Exception("Mesh does not have an attached vertex attribute with binding location %d", bindingLocation);
+
+	attachedAttributes[index].enabled = enable;
+	attributesID.invalidate();
+}
+
+bool Mesh::isAttributeEnabled(int bindingLocation) const
+{
+	int index = getAttachedAttributeIndex(bindingLocation);
+	if (index == -1)
+		throw love::Exception("Mesh does not have an attached vertex attribute with binding location %d", bindingLocation);
+
+	return attachedAttributes[index].enabled;
+}
+
 void Mesh::attachAttribute(const std::string &name, Buffer *buffer, Mesh *mesh, const std::string &attachname, int startindex, AttributeStep step)
 {
-	auto gfx = Module::getInstance<Graphics>(Module::M_GRAPHICS);
-
-	BufferAttribute oldattrib = {};
-	BufferAttribute newattrib = {};
+	BufferAttribute oldattrib;
+	BufferAttribute newattrib;
 
 	int oldindex = getAttachedAttributeIndex(name);
 	if (oldindex != -1)
@@ -251,15 +324,44 @@ void Mesh::attachAttribute(const std::string &name, Buffer *buffer, Mesh *mesh, 
 	newattrib.startArrayIndex = startindex;
 	newattrib.step = step;
 
-	finalizeAttribute(gfx, newattrib);
-
-	if (newattrib.indexInBuffer < 0)
-		throw love::Exception("The specified vertex buffer does not have a vertex attribute named '%s'", attachname.c_str());
+	finalizeAttribute(newattrib);
 
 	if (oldindex != -1)
 		attachedAttributes[oldindex] = newattrib;
 	else
 		attachedAttributes.push_back(newattrib);
+
+	attributesID.invalidate();
+}
+
+void Mesh::attachAttribute(int bindingLocation, Buffer *buffer, Mesh *mesh, int attachBindingLocation, int startindex, AttributeStep step)
+{
+	BufferAttribute oldattrib;
+	BufferAttribute newattrib;
+
+	int oldindex = getAttachedAttributeIndex(bindingLocation);
+	if (oldindex != -1)
+		oldattrib = attachedAttributes[oldindex];
+	else if (attachedAttributes.size() + 1 > VertexAttributes::MAX)
+		throw love::Exception("A maximum of %d attributes can be attached at once.", VertexAttributes::MAX);
+
+	newattrib.bindingLocation = bindingLocation;
+	newattrib.buffer = buffer;
+	newattrib.mesh = mesh;
+	newattrib.enabled = oldattrib.buffer.get() ? oldattrib.enabled : true;
+	newattrib.bindingLocationInBuffer = attachBindingLocation;
+	newattrib.indexInBuffer = -1;
+	newattrib.startArrayIndex = startindex;
+	newattrib.step = step;
+
+	finalizeAttribute(newattrib);
+
+	if (oldindex != -1)
+		attachedAttributes[oldindex] = newattrib;
+	else
+		attachedAttributes.push_back(newattrib);
+
+	attributesID.invalidate();
 }
 
 bool Mesh::detachAttribute(const std::string &name)
@@ -273,6 +375,22 @@ bool Mesh::detachAttribute(const std::string &name)
 	if (vertexBuffer.get() && vertexBuffer->getDataMemberIndex(name) != -1)
 		attachAttribute(name, vertexBuffer, nullptr, name);
 
+	attributesID.invalidate();
+	return true;
+}
+
+bool Mesh::detachAttribute(int bindingLocation)
+{
+	int index = getAttachedAttributeIndex(bindingLocation);
+	if (index == -1)
+		return false;
+
+	attachedAttributes.erase(attachedAttributes.begin() + index);
+
+	if (vertexBuffer.get() && vertexBuffer->getDataMemberIndex(bindingLocation) != -1)
+		attachAttribute(bindingLocation, vertexBuffer, nullptr, bindingLocation);
+
+	attributesID.invalidate();
 	return true;
 }
 
@@ -542,6 +660,58 @@ bool Mesh::getDrawRange(int &start, int &count) const
 	return true;
 }
 
+void Mesh::updateVertexAttributes(Graphics *gfx)
+{
+	VertexAttributes attributes;
+	BufferBindings &buffers = bufferBindings;
+
+	int activebuffers = 0;
+
+	for (const auto &attrib : attachedAttributes)
+	{
+		if (!attrib.enabled)
+			continue;
+
+		Buffer *buffer = attrib.buffer.get();
+		int bindinglocation = attrib.bindingLocation;
+
+		// Query the index from the shader as a fallback to support old code that
+		// hasn't set a binding location.
+		if (bindinglocation < 0 && Shader::current)
+			bindinglocation = Shader::current->getVertexAttributeIndex(attrib.name);
+
+		if (bindinglocation >= 0)
+		{
+			const auto &member = buffer->getDataMember(attrib.indexInBuffer);
+
+			uint16 offset = (uint16)member.offset;
+			uint16 stride = (uint16)buffer->getArrayStride();
+			size_t bufferoffset = (size_t)stride * attrib.startArrayIndex;
+
+			int bufferindex = activebuffers;
+
+			for (int i = 0; i < activebuffers; i++)
+			{
+				if (buffers.info[i].buffer == buffer && buffers.info[i].offset == bufferoffset
+					&& attributes.bufferLayouts[i].stride == stride && attributes.getBufferStep(i) == attrib.step)
+				{
+					bufferindex = i;
+					break;
+				}
+			}
+
+			attributes.set(bindinglocation, member.decl.format, offset, bufferindex);
+			attributes.setBufferLayout(bufferindex, stride, attrib.step);
+
+			buffers.set(bufferindex, buffer, bufferoffset);
+
+			activebuffers = std::max(activebuffers, bufferindex + 1);
+		}
+	}
+
+	attributesID = gfx->registerVertexAttributes(attributes);
+}
+
 void Mesh::draw(Graphics *gfx, const love::Matrix4 &m)
 {
 	drawInternal(gfx, m, 1, nullptr, 0);
@@ -561,9 +731,6 @@ void Mesh::drawInternal(Graphics *gfx, const Matrix4 &m, int instancecount, Buff
 {
 	if (vertexCount <= 0 || (instancecount <= 0 && indirectargs == nullptr))
 		return;
-
-	if (instancecount > 1 && !gfx->getCapabilities().features[Graphics::FEATURE_INSTANCING])
-		throw love::Exception("Instancing is not supported on this system.");
 
 	if (indirectargs != nullptr)
 	{
@@ -587,55 +754,29 @@ void Mesh::drawInternal(Graphics *gfx, const Matrix4 &m, int instancecount, Buff
 	flush();
 
 	if (Shader::isDefaultActive())
-		Shader::attachDefault(Shader::STANDARD_DEFAULT);
+		Shader::attachDefault(primitiveType == PRIMITIVE_POINTS ? Shader::STANDARD_POINTS : Shader::STANDARD_DEFAULT);
 
 	if (Shader::current)
 		Shader::current->validateDrawState(primitiveType, texture);
 
-	VertexAttributes attributes;
-	BufferBindings buffers;
-
-	int activebuffers = 0;
+	bool attributesIDneedsupdate = !attributesID.isValid();
 
 	for (const auto &attrib : attachedAttributes)
 	{
 		if (!attrib.enabled)
 			continue;
 
-		Buffer *buffer = attrib.buffer.get();
-		int attributeindex = -1;
+		if (attrib.mesh.get())
+			attrib.mesh->flush();
 
-		// If the attribute is one of the LOVE-defined ones, use the constant
-		// attribute index for it, otherwise query the index from the shader.
-		BuiltinVertexAttribute builtinattrib;
-		if (getConstant(attrib.name.c_str(), builtinattrib))
-			attributeindex = (int) builtinattrib;
-		else if (Shader::current)
-			attributeindex = Shader::current->getVertexAttributeIndex(attrib.name);
-
-		if (attributeindex >= 0)
-		{
-			if (attrib.mesh.get())
-				attrib.mesh->flush();
-
-			const auto &member = buffer->getDataMember(attrib.indexInBuffer);
-
-			uint16 offset = (uint16) member.offset;
-			uint16 stride = (uint16) buffer->getArrayStride();
-			size_t bufferoffset = (size_t) stride * attrib.startArrayIndex;
-
-			attributes.set(attributeindex, member.decl.format, offset, activebuffers);
-			attributes.setBufferLayout(activebuffers, stride, attrib.step);
-
-			// TODO: Ideally we want to reuse buffers with the same stride+step.
-			buffers.set(activebuffers, buffer, bufferoffset);
-			activebuffers++;
-		}
+		// Query the index from the shader as a fallback to support old code that
+		// hasn't set a binding location.
+		if (attrib.bindingLocation < 0)
+			attributesIDneedsupdate = true;
 	}
 
-	// Not supported on all platforms or GL versions, I believe.
-	if ((attributes.enableBits & ~(ATTRIBFLAG_TEXCOORD | ATTRIBFLAG_COLOR)) == 0)
-		throw love::Exception("Mesh must have an enabled VertexPosition or custom attribute to be drawn.");
+	if (attributesIDneedsupdate)
+		updateVertexAttributes(gfx);
 
 	Graphics::TempTransform transform(gfx, m);
 
@@ -662,7 +803,7 @@ void Mesh::drawInternal(Graphics *gfx, const Matrix4 &m, int instancecount, Buff
 		if (range.isValid())
 			r.intersect(range);
 
-		Graphics::DrawIndexedCommand cmd(&attributes, &buffers, indexbuffer);
+		Graphics::DrawIndexedCommand cmd(attributesID, &bufferBindings, indexbuffer);
 
 		cmd.primitiveType = primitiveType;
 		cmd.indexType = indexDataType;
@@ -685,7 +826,7 @@ void Mesh::drawInternal(Graphics *gfx, const Matrix4 &m, int instancecount, Buff
 		if (range.isValid())
 			r.intersect(range);
 
-		Graphics::DrawCommand cmd(&attributes, &buffers);
+		Graphics::DrawCommand cmd(attributesID, &bufferBindings);
 
 		cmd.primitiveType = primitiveType;
 		cmd.vertexStart = (int) r.getOffset();

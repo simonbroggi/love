@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -26,6 +26,7 @@
 #include "Texture.h"
 #include "ShaderStage.h"
 #include "Resource.h"
+#include "Buffer.h"
 
 // STL
 #include <string>
@@ -50,7 +51,6 @@ public:
 
 	enum Language
 	{
-		LANGUAGE_GLSL1,
 		LANGUAGE_GLSL3,
 		LANGUAGE_GLSL4,
 		LANGUAGE_MAX_ENUM
@@ -64,7 +64,6 @@ public:
 		BUILTIN_TEXTURE_VIDEO_CB,
 		BUILTIN_TEXTURE_VIDEO_CR,
 		BUILTIN_UNIFORMS_PER_DRAW,
-		BUILTIN_UNIFORMS_PER_DRAW_2,
 		BUILTIN_MAX_ENUM
 	};
 
@@ -160,6 +159,7 @@ public:
 		std::string name;
 
 		int resourceIndex;
+		int bindingStartIndex;
 
 		union
 		{
@@ -184,11 +184,9 @@ public:
  	{
  		Matrix4 transformMatrix;
  		Matrix4 projectionMatrix;
- 		Vector4 normalMatrix[3]; // 3x3 matrix padded to an array of 3 vector4s.
+		Vector4 scaleParams;
 		Vector4 clipSpaceParams;
  		Colorf constantColor;
-
-		// Pixel shader-centric variables past this point.
 		Vector4 screenSizeParams;
  	};
 
@@ -247,8 +245,8 @@ public:
 
 	virtual void updateUniform(const UniformInfo *info, int count) = 0;
 
-	virtual void sendTextures(const UniformInfo *info, Texture **textures, int count) = 0;
-	virtual void sendBuffers(const UniformInfo *info, Buffer **buffers, int count) = 0;
+	void sendTextures(const UniformInfo *info, Texture **textures, int count);
+	void sendBuffers(const UniformInfo *info, Buffer **buffers, int count);
 
 	/**
 	 * Gets whether a uniform with the specified name exists and is actively
@@ -259,12 +257,19 @@ public:
 	/**
 	 * Sets the textures used when rendering a video. For internal use only.
 	 **/
-	virtual void setVideoTextures(Texture *ytexture, Texture *cbtexture, Texture *crtexture) = 0;
+	void setVideoTextures(Texture *ytexture, Texture *cbtexture, Texture *crtexture);
 
 	const UniformInfo *getMainTextureInfo() const;
 	void validateDrawState(PrimitiveType primtype, Texture *maintexture) const;
 
 	void getLocalThreadgroupSize(int *x, int *y, int *z);
+
+	const std::vector<Buffer::DataDeclaration> *getBufferFormat(const std::string &name) const;
+
+	bool isUsingDeprecatedTextureFunctions() const;
+	bool isUsingDeprecatedTextureUniform() const;
+
+	const std::string& getUnsetVertexInputLocationsString() const { return unsetVertexInputLocationsString; }
 
 	static SourceInfo getSourceInfo(const std::string &src);
 	static std::string createShaderStageCode(Graphics *gfx, ShaderStageType stage, const std::string &code, const CompileOptions &options, const SourceInfo &info, bool gles, bool checksystemfeatures);
@@ -286,6 +291,8 @@ protected:
 
 	struct Reflection
 	{
+		std::map<std::string, int> vertexInputs;
+
 		std::map<std::string, UniformInfo> texelBuffers;
 		std::map<std::string, UniformInfo> storageBuffers;
 		std::map<std::string, UniformInfo> sampledTextures;
@@ -295,6 +302,8 @@ protected:
 		std::map<std::string, UniformInfo *> allUniforms;
 
 		std::map<std::string, std::vector<LocalUniformValue>> localUniformInitializerValues;
+
+		std::map<std::string, std::vector<Buffer::DataDeclaration>> bufferFormats;
 
 		int textureCount;
 		int bufferCount;
@@ -309,6 +318,14 @@ protected:
 
 	// std140 uniform buffer alignment-aware copy.
 	void copyToUniformBuffer(const UniformInfo *info, const void *src, void *dst, int count) const;
+
+	void sendTextures(const UniformInfo *info, Texture **textures, int count, bool internalupdate);
+	void sendBuffers(const UniformInfo *info, Buffer **buffers, int count, bool internalupdate);
+
+	virtual void applyTexture(const UniformInfo *info, int i, Texture *texture, UniformType basetype, bool isdefault) = 0;
+	virtual void applyBuffer(const UniformInfo *info, int i, Buffer *buffer, UniformType basetype, bool isdefault) = 0;
+
+	void flushBatchedDraws() const;
 
 	static std::string canonicaliizeUniformName(const std::string &name);
 	static bool validateInternal(StrongRef<ShaderStage> stages[], std::string& err, Reflection &reflection);
@@ -326,6 +343,8 @@ protected:
 	std::vector<Buffer *> activeBuffers;
 
 	std::string debugName;
+
+	std::string unsetVertexInputLocationsString;
 
 }; // Shader
 

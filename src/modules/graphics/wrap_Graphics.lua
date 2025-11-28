@@ -24,7 +24,7 @@ misrepresented as being the original software.
 
 local table_concat = table.concat
 local ipairs = ipairs
-local pcall = pcall
+local pcall, type, error = pcall, type, error
 local graphics = love.graphics
 
 function graphics.newVideo(file, settings)
@@ -55,6 +55,8 @@ end
 function graphics.stencil(func, action, value, keepvalues)
 	love.markDeprecated(2, "love.graphics.stencil", "function", "replaced", "love.graphics.setStencilMode or setStencilState")
 
+	if action == nil then action = "replace" end
+	
 	if not keepvalues then
 		graphics.clear(false, true, false)
 	end

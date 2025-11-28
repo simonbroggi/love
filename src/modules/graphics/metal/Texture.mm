@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2006-2024 LOVE Development Team
+ * Copyright (c) 2006-2025 LOVE Development Team
  *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
@@ -208,6 +208,8 @@ Texture::Texture(love::graphics::Graphics *gfxbase, id<MTLDevice> device, const 
 			}
 		}
 	}
+
+	updateGraphicsMemorySize(true);
 
 	// Non-readable textures can't have mipmaps (enforced in the base class),
 	// so generateMipmaps here is fine - when they aren't already initialized.
